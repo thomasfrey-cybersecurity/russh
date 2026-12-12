@@ -472,62 +472,114 @@ mod tests {
         auth
     }
 
-    /// Requests russh cannot accept, with the arguments
-    /// `Handler::auth_unsupported` must see for each.
-    fn unsupported_requests() -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>, UnsupportedAuth)> {
-        let request = |user: &[u8], method: &[u8], reason| {
+    fn ed25519_key() -> PublicKey {
+        PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519)
+            .unwrap()
+            .public_key()
+            .clone()
+    }
+
+    /// The rest of a `publickey` query for `key`, announced as `algorithm`.
+    fn publickey_query(algorithm: &[u8], key: &PublicKey) -> Vec<u8> {
+        let mut rest = vec![0];
+        encode_string(&mut rest, algorithm);
+        encode_string(&mut rest, &key.to_bytes().unwrap());
+        rest
+    }
+
+    /// The rest of a `keyboard-interactive` request.
+    fn keyboard_interactive() -> Vec<u8> {
+        let mut rest = Vec::new();
+        encode_string(&mut rest, b""); // language tag
+        encode_string(&mut rest, b""); // submethods
+        rest
+    }
+
+    /// Requests russh rejects without asking the handler, with the
+    /// arguments `Handler::auth_rejected` must see for each.
+    fn requests_russh_rejects() -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>, AuthRejection)> {
+        let request = |user: &[u8], method: &[u8], rest: &[u8], reason| {
             (
-                auth_packet(user, method, b"\0\0\0\0"),
+                auth_packet(user, method, rest),
                 user.to_vec(),
                 method.to_vec(),
                 reason,
             )
         };
+        let key = ed25519_key();
         vec![
-            request(b"root", b"hostbased", UnsupportedAuth::Method),
-            request(b"root", b"gssapi-with-mic", UnsupportedAuth::Method),
-            request(b"root", b"gssapi-keyex", UnsupportedAuth::Method),
-            request(b"root", b"no-such-method", UnsupportedAuth::Method),
-            request(b"root", b"m\xe9thode", UnsupportedAuth::Method),
+            request(b"root", b"hostbased", b"\0\0\0\0", AuthRejection::Method),
+            request(b"root", b"gssapi-with-mic", b"\0\0\0\0", AuthRejection::Method),
+            request(b"root", b"gssapi-keyex", b"\0\0\0\0", AuthRejection::Method),
+            request(b"root", b"no-such-method", b"\0\0\0\0", AuthRejection::Method),
+            request(b"root", b"m\xe9thode", b"\0\0\0\0", AuthRejection::Method),
             (
                 password_packet(b"root", b"old", Some(b"new")),
                 b"root".to_vec(),
                 b"password".to_vec(),
-                UnsupportedAuth::PasswordChange,
+                AuthRejection::PasswordChange,
             ),
-            request(b"r\xf6ot", b"publickey", UnsupportedAuth::UserNotUtf8),
-            request(b"r\xf6ot", b"keyboard-interactive", UnsupportedAuth::UserNotUtf8),
-            request(b"r\xf6ot", b"none", UnsupportedAuth::UserNotUtf8),
+            request(
+                b"r\xf6ot",
+                b"publickey",
+                &publickey_query(b"ssh-ed25519", &key),
+                AuthRejection::UserNotUtf8,
+            ),
+            request(
+                b"r\xf6ot",
+                b"keyboard-interactive",
+                &keyboard_interactive(),
+                AuthRejection::UserNotUtf8,
+            ),
+            request(b"r\xf6ot", b"none", b"", AuthRejection::UserNotUtf8),
         ]
     }
 
-    /// Answers every request russh cannot accept with `answer` and records
-    /// what it was asked.
-    struct Unsupported {
-        answer: fn() -> UnsupportedAuthReply,
+    /// Records every rejection and answers it with `answer`; accepts public
+    /// key offers if `accept_offers`.
+    struct Rejections {
+        answer: fn() -> AuthRejectionReply,
         delay: std::time::Duration,
-        seen: Vec<(Vec<u8>, Vec<u8>, UnsupportedAuth)>,
+        accept_offers: bool,
+        seen: Vec<(Vec<u8>, Vec<u8>, AuthRejection)>,
     }
 
-    impl Unsupported {
-        fn answering(answer: fn() -> UnsupportedAuthReply) -> Self {
-            Unsupported {
+    impl Rejections {
+        fn answering(answer: fn() -> AuthRejectionReply) -> Self {
+            Rejections {
                 answer,
                 delay: std::time::Duration::ZERO,
+                accept_offers: false,
                 seen: Vec::new(),
             }
         }
+
+        fn reasons(&self) -> Vec<AuthRejection> {
+            self.seen.iter().map(|(_, _, reason)| *reason).collect()
+        }
     }
 
-    impl Handler for Unsupported {
+    impl Handler for Rejections {
         type Error = Error;
 
-        async fn auth_unsupported(
+        async fn auth_publickey_offered(
+            &mut self,
+            _user: &str,
+            _offer: PublicKeyOffer<'_>,
+        ) -> Result<Auth, Error> {
+            Ok(if self.accept_offers {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            })
+        }
+
+        async fn auth_rejected(
             &mut self,
             user: &[u8],
             method: &[u8],
-            reason: UnsupportedAuth,
-        ) -> Result<UnsupportedAuthReply, Error> {
+            reason: AuthRejection,
+        ) -> Result<AuthRejectionReply, Error> {
             self.seen.push((user.to_vec(), method.to_vec(), reason));
             tokio::time::sleep(self.delay).await;
             Ok((self.answer)())
@@ -562,11 +614,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn requests_russh_cannot_accept_reach_the_handler() {
+    async fn requests_russh_rejects_reach_the_handler() {
         let mut session = quick_auth_session();
-        let mut handler = Unsupported::answering(UnsupportedAuthReply::default);
+        let mut handler = Rejections::answering(AuthRejectionReply::default);
         let mut expected = Vec::new();
-        for (packet, user, method, reason) in unsupported_requests() {
+        for (packet, user, method, reason) in requests_russh_rejects() {
             session.process_packet(&mut handler, &packet).await.unwrap();
             expected.push((user, method, reason));
         }
@@ -575,7 +627,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn by_default_requests_russh_cannot_accept_are_rejected_as_before() {
+    async fn by_default_requests_russh_rejects_are_rejected_as_before() {
         struct Default;
 
         impl Handler for Default {
@@ -583,7 +635,7 @@ mod tests {
         }
 
         let mut session = quick_auth_session();
-        for (packet, user, method, _) in unsupported_requests() {
+        for (packet, user, method, _) in requests_russh_rejects() {
             session.process_packet(&mut Default, &packet).await.unwrap();
             let replies = take_replies(&mut session);
             assert_eq!(replies.len(), 1, "{user:?} {method:?}");
@@ -597,10 +649,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn each_request_russh_cannot_accept_is_a_failed_attempt() {
+    async fn each_request_russh_rejects_is_a_failed_attempt() {
         let mut session = quick_auth_session();
-        let mut handler = Unsupported::answering(UnsupportedAuthReply::default);
-        for (n, (packet, user, method, _)) in unsupported_requests().into_iter().enumerate() {
+        let mut handler = Rejections::answering(AuthRejectionReply::default);
+        for (n, (packet, user, method, _)) in requests_russh_rejects().into_iter().enumerate() {
             session.process_packet(&mut handler, &packet).await.unwrap();
             let replies = take_replies(&mut session);
             assert_eq!(replies.len(), 1, "{user:?} {method:?}");
@@ -616,14 +668,42 @@ mod tests {
         }
     }
 
-    /// The default `auth_password_bytes` passes a user name or password
-    /// that is not UTF-8 to `auth_unsupported`, so a handler that only
-    /// implements `auth_password` can still answer it in its own time; the
-    /// request is rejected like any failed password.
+    /// The handler's own rejections reach `auth_rejected` as well, so it is
+    /// the one place for what all rejections share.
     #[tokio::test]
-    async fn a_password_request_that_is_not_utf8_reaches_auth_unsupported() {
+    async fn rejections_by_the_handler_reach_auth_rejected_too() {
         let mut session = quick_auth_session();
-        let mut handler = Unsupported::answering(UnsupportedAuthReply::default);
+        let mut handler = Rejections::answering(AuthRejectionReply::default);
+        let key = ed25519_key();
+        for packet in [
+            auth_packet(b"root", b"none", b""),
+            password_packet(b"root", b"secret", None),
+            auth_packet(b"root", b"keyboard-interactive", &keyboard_interactive()),
+            publickey_probe_packet("root", &key),
+        ] {
+            session.process_packet(&mut handler, &packet).await.unwrap();
+            assert_eq!(take_replies(&mut session).len(), 1);
+        }
+        let expected: Vec<_> = ["none", "password", "keyboard-interactive", "publickey"]
+            .into_iter()
+            .map(|method| {
+                (
+                    b"root".to_vec(),
+                    method.as_bytes().to_vec(),
+                    AuthRejection::Handler,
+                )
+            })
+            .collect();
+        assert_eq!(handler.seen, expected);
+    }
+
+    /// A user name or password that is not UTF-8 reaches `auth_rejected`
+    /// with its own reason when the default `auth_password_bytes` rejects
+    /// it, which is rejected like any failed password.
+    #[tokio::test]
+    async fn a_password_request_that_is_not_utf8_says_why_it_is_rejected() {
+        let mut session = quick_auth_session();
+        let mut handler = Rejections::answering(AuthRejectionReply::default);
         session
             .process_packet(&mut handler, &password_packet(b"root", b"pa\xdf", None))
             .await
@@ -638,12 +718,12 @@ mod tests {
                 (
                     b"root".to_vec(),
                     b"password".to_vec(),
-                    UnsupportedAuth::PasswordNotUtf8
+                    AuthRejection::PasswordNotUtf8
                 ),
                 (
                     b"r\xf6ot".to_vec(),
                     b"password".to_vec(),
-                    UnsupportedAuth::UserNotUtf8
+                    AuthRejection::UserNotUtf8
                 ),
             ]
         );
@@ -660,33 +740,136 @@ mod tests {
             panic!("authenticated");
         };
         assert_eq!(auth.rejection_count, 2);
+    }
 
-        // The reply sets the methods the rejection lists.
-        let mut session = quick_auth_session();
-        let mut handler = Unsupported::answering(|| UnsupportedAuthReply {
-            proceed_with_methods: Some(MethodSet::from(
-                &[MethodKind::PublicKey, MethodKind::Password][..],
-            )),
-        });
-        session
-            .process_packet(&mut handler, &password_packet(b"root", b"\xff", None))
-            .await
+    #[tokio::test]
+    async fn a_signature_that_does_not_verify_is_an_invalid_signature() {
+        let private = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let key = private.public_key().clone();
+        let mut packet = publickey_signed_packet("root", Arc::new(private), &key);
+        *packet.last_mut().unwrap() ^= 1;
+
+        let mut session = test_auth_session();
+        let mut handler = Rejections::answering(AuthRejectionReply::default);
+        handler.accept_offers = true;
+        session.process_packet(&mut handler, &packet).await.unwrap();
+        assert_eq!(handler.reasons(), [AuthRejection::InvalidSignature]);
+        assert_eq!(handler.seen[0].1, b"publickey");
+    }
+
+    #[tokio::test]
+    async fn a_certificate_russh_cannot_accept_is_an_invalid_certificate() {
+        let ca = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let certificate = |cert_type, valid_after, valid_before| {
+            let user =
+                PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+            let mut builder = ssh_key::certificate::Builder::new_with_random_nonce(
+                &mut rand::rng(),
+                user.public_key().key_data().clone(),
+                valid_after,
+                valid_before,
+            )
             .unwrap();
+            builder.serial(1).unwrap();
+            builder.key_id("test").unwrap();
+            builder.cert_type(cert_type).unwrap();
+            builder.valid_principal("root").unwrap();
+            let cert = builder.sign(&ca).unwrap();
+            let mut rest = vec![0];
+            encode_string(&mut rest, b"ssh-ed25519-cert-v01@openssh.com");
+            encode_string(&mut rest, &cert.to_bytes().unwrap());
+            auth_packet(b"root", b"publickey", &rest)
+        };
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let host = certificate(ssh_key::certificate::CertType::Host, now - 60, now + 60);
+        let expired = certificate(ssh_key::certificate::CertType::User, now - 120, now - 60);
+
+        let mut session = quick_auth_session();
+        let mut handler = Rejections::answering(AuthRejectionReply::default);
+        handler.accept_offers = true;
+        for packet in [host, expired] {
+            session.process_packet(&mut handler, &packet).await.unwrap();
+            assert_eq!(take_replies(&mut session).len(), 1);
+        }
         assert_eq!(
-            failure(&take_replies(&mut session)[0]),
-            ("publickey,password".to_owned(), false)
+            handler.reasons(),
+            [
+                AuthRejection::InvalidCertificate,
+                AuthRejection::InvalidCertificate
+            ]
         );
     }
 
     #[tokio::test]
-    async fn the_handler_chooses_the_methods_a_rejection_lists() {
+    async fn a_keyboard_interactive_response_that_answers_no_request_is_unexpected() {
         let mut session = quick_auth_session();
-        let mut handler = Unsupported::answering(|| UnsupportedAuthReply {
+        let mut handler = Rejections::answering(AuthRejectionReply::default);
+        let response = [msg::USERAUTH_INFO_RESPONSE, 0, 0, 0, 0];
+        session.process_packet(&mut handler, &response).await.unwrap();
+        assert!(!failure(&take_replies(&mut session)[0]).1);
+        assert_eq!(
+            handler.seen,
+            [(
+                Vec::new(),
+                b"keyboard-interactive".to_vec(),
+                AuthRejection::UnexpectedResponse
+            )]
+        );
+    }
+
+    /// A request russh rejects for its user name is still read in full: a
+    /// malformed one ends the connection, whatever the user name.
+    #[tokio::test]
+    async fn a_malformed_request_is_an_error_whatever_the_user_name() {
+        let key = ed25519_key();
+        let mut publickey = publickey_query(b"ssh-ed25519", &key);
+        publickey.push(0);
+        let mut keyboard = keyboard_interactive();
+        keyboard.push(0);
+        let malformed = [
+            (&b"publickey"[..], publickey),
+            (&b"keyboard-interactive"[..], keyboard),
+            (&b"none"[..], vec![0]),
+        ];
+        for user in [&b"root"[..], &b"r\xf6ot"[..]] {
+            for (method, rest) in &malformed {
+                let mut session = quick_auth_session();
+                let mut handler = Rejections::answering(AuthRejectionReply::default);
+                let packet = auth_packet(user, method, rest);
+                assert!(
+                    session.process_packet(&mut handler, &packet).await.is_err(),
+                    "{user:?} {method:?}"
+                );
+                assert!(handler.seen.is_empty(), "{user:?} {method:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_handler_chooses_the_methods_a_rejection_lists() {
+        let mut session = session_with_max_auth_attempts(0);
+        let mut handler = Rejections::answering(|| AuthRejectionReply {
             proceed_with_methods: Some(MethodSet::from(
                 &[MethodKind::PublicKey, MethodKind::Password][..],
             )),
         });
-        for (packet, user, method, _) in unsupported_requests() {
+        let mut requests = requests_russh_rejects();
+        requests.push((
+            password_packet(b"root", b"\xff", None),
+            b"root".to_vec(),
+            b"password".to_vec(),
+            AuthRejection::PasswordNotUtf8,
+        ));
+        requests.push((
+            password_packet(b"root", b"secret", None),
+            b"root".to_vec(),
+            b"password".to_vec(),
+            AuthRejection::Handler,
+        ));
+        for (packet, user, method, _) in requests {
             session.process_packet(&mut handler, &packet).await.unwrap();
             let replies = take_replies(&mut session);
             assert_eq!(
@@ -713,9 +896,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn requests_russh_cannot_accept_count_toward_max_auth_attempts() {
+    async fn requests_russh_rejects_count_toward_max_auth_attempts() {
         let mut session = session_with_max_auth_attempts(3);
-        let mut handler = Unsupported::answering(UnsupportedAuthReply::default);
+        let mut handler = Rejections::answering(AuthRejectionReply::default);
         let requests = [
             auth_packet(b"root", b"hostbased", b""),
             password_packet(b"root", b"old", Some(b"new")),
@@ -726,8 +909,9 @@ mod tests {
         }
         assert!(!session.common.disconnected);
         // The third failure reaches the limit: a disconnect, no failure.
+        let query = publickey_query(b"ssh-ed25519", &ed25519_key());
         session
-            .process_packet(&mut handler, &auth_packet(b"\xff", b"publickey", b""))
+            .process_packet(&mut handler, &auth_packet(b"\xff", b"publickey", &query))
             .await
             .unwrap();
         assert!(session.common.disconnected);
@@ -736,12 +920,14 @@ mod tests {
             replies.iter().all(|r| r.first() != Some(&MSG_USERAUTH_FAILURE)),
             "{replies:?}"
         );
+        // The handler was asked about the last one too.
+        assert_eq!(handler.seen.len(), 3);
     }
 
     #[tokio::test]
     async fn an_initial_none_request_with_a_user_name_that_is_not_utf8_is_not_counted() {
         let mut session = session_with_max_auth_attempts(2);
-        let mut handler = Unsupported::answering(UnsupportedAuthReply::default);
+        let mut handler = Rejections::answering(AuthRejectionReply::default);
         session
             .process_packet(&mut handler, &auth_packet(b"\xff", b"none", b""))
             .await
@@ -766,31 +952,30 @@ mod tests {
     async fn without_a_rejection_time_the_handler_decides_when_a_rejection_is_sent() {
         let handler_delay = std::time::Duration::from_millis(30);
         let padding = std::time::Duration::from_millis(400);
+        let query = publickey_query(b"ssh-ed25519", &ed25519_key());
         let packets = [
             auth_packet(b"root", b"none", b""),
             auth_packet(b"root", b"hostbased", b""),
             password_packet(b"root", b"old", Some(b"new")),
-            auth_packet(b"\xff", b"publickey", b""),
+            auth_packet(b"\xff", b"publickey", &query),
             password_packet(b"root", b"\xff", None),
+            password_packet(b"root", b"secret", None),
             auth_packet(b"root", b"none", b""),
         ];
 
         let mut session = quick_auth_session();
-        let mut handler = Unsupported::answering(UnsupportedAuthReply::default);
+        let mut handler = Rejections::answering(AuthRejectionReply::default);
         handler.delay = handler_delay;
         for packet in &packets {
-            let asked = handler.seen.len();
             let start = std::time::Instant::now();
             session.process_packet(&mut handler, packet).await.unwrap();
             let elapsed = start.elapsed();
             assert_eq!(take_replies(&mut session).len(), 1);
             // The rejection waits for the handler, but not for any padding.
-            if handler.seen.len() > asked {
-                assert!(elapsed >= handler_delay, "{elapsed:?} for {packet:?}");
-            }
+            assert!(elapsed >= handler_delay, "{elapsed:?} for {packet:?}");
             assert!(elapsed < padding, "{elapsed:?} for {packet:?}");
         }
-        assert_eq!(handler.seen.len(), 4);
+        assert_eq!(handler.seen.len(), packets.len());
 
         let mut session = test_auth_session();
         session.common.config = Arc::new(Config {
@@ -798,7 +983,8 @@ mod tests {
             auth_rejection_time_initial: Some(padding),
             ..Config::default()
         });
-        for packet in &packets[1..5] {
+        handler.delay = std::time::Duration::ZERO;
+        for packet in &packets[1..6] {
             let start = std::time::Instant::now();
             session.process_packet(&mut handler, packet).await.unwrap();
             assert!(start.elapsed() >= padding, "{packet:?}");
@@ -1648,10 +1834,8 @@ impl Encrypted {
                     // A password change is not supported: the request fails
                     // and, as in OpenSSH's sshd, "password" stays offered.
                     auth_user.clear();
-                    let reply = handler
-                        .auth_unsupported(&user_bytes, &method, UnsupportedAuth::PasswordChange)
-                        .await?;
-                    reject_unsupported(until, &mut self.write, auth_request, reply, true).await?;
+                    let rejected = Rejected::counted(&user_bytes, &method, AuthRejection::PasswordChange);
+                    reject_request(handler, until, &mut self.write, auth_request, rejected).await?;
                     return Ok(());
                 }
                 let auth = handler.auth_password_bytes(&user_bytes, &password).await?;
@@ -1675,28 +1859,39 @@ impl Encrypted {
                     } else {
                         auth_request.methods.remove(MethodKind::Password);
                     }
-                    reject_auth_request(until, &mut self.write, auth_request).await?;
+                    // The default `auth_password_bytes` rejects a user name
+                    // or password that is not UTF-8.
+                    let reason = if !user_is_utf8 {
+                        AuthRejection::UserNotUtf8
+                    } else if str::from_utf8(&password).is_err() {
+                        AuthRejection::PasswordNotUtf8
+                    } else {
+                        AuthRejection::Handler
+                    };
+                    let rejected = Rejected::counted(&user_bytes, &method, reason);
+                    reject_request(handler, until, &mut self.write, auth_request, rejected).await?;
                 }
                 Ok(())
-            } else if !user_is_utf8 {
-                // No other method takes a user name that is not UTF-8.
+            } else if method.as_ref() == b"publickey" && !user_is_utf8 {
+                // No method but `password` takes a user name that is not
+                // UTF-8. The request is still read in full, as for any
+                // user: a malformed one ends the connection.
+                let is_real = map_err!(u8::decode(r))?;
+                let _algorithm = map_err!(String::decode(r))?;
+                let _key = map_err!(Bytes::decode(r))?;
+                if is_real != 0 {
+                    let _signature = map_err!(Bytes::decode(r))?;
+                }
+                map_err!(ensure_end(r))?;
                 let auth_request = if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state
                 {
                     a
                 } else {
                     unreachable!()
                 };
-                // As for any user, a `none` request that opens the
-                // authentication is not counted.
-                let counted = method.as_ref() != b"none" || initial_auth_until.is_none();
-                if method.as_ref() == b"none" {
-                    until = initial_auth_until.unwrap_or(until);
-                }
                 auth_user.clear();
-                let reply = handler
-                    .auth_unsupported(&user_bytes, &method, UnsupportedAuth::UserNotUtf8)
-                    .await?;
-                reject_unsupported(until, &mut self.write, auth_request, reply, counted).await?;
+                let rejected = Rejected::counted(&user_bytes, &method, AuthRejection::UserNotUtf8);
+                reject_request(handler, until, &mut self.write, auth_request, rejected).await?;
                 Ok(())
             } else if method.as_ref() == b"publickey" {
                 self.server_read_auth_request_pk(
@@ -1718,6 +1913,19 @@ impl Encrypted {
 
                 until = initial_auth_until.unwrap_or(until);
                 map_err!(ensure_end(r))?;
+                // As OpenSSH, a `none` request that opens the authentication
+                // is a query of the methods, no failure.
+                let counted = initial_auth_until.is_none();
+
+                if !user_is_utf8 {
+                    auth_user.clear();
+                    let rejected = Rejected {
+                        counted,
+                        ..Rejected::counted(&user_bytes, &method, AuthRejection::UserNotUtf8)
+                    };
+                    reject_request(handler, until, &mut self.write, auth_request, rejected).await?;
+                    return Ok(());
+                }
 
                 let auth = handler.auth_none(&user).await?;
                 if let Auth::Accept = auth {
@@ -1740,13 +1948,11 @@ impl Encrypted {
                     } else {
                         auth_request.methods.remove(MethodKind::None);
                     }
-                    // As OpenSSH, a `none` request that opens the
-                    // authentication is a query of the methods, no failure.
-                    if initial_auth_until.is_some() {
-                        reject_auth_request_uncounted(until, &mut self.write, auth_request).await?;
-                    } else {
-                        reject_auth_request(until, &mut self.write, auth_request).await?;
-                    }
+                    let rejected = Rejected {
+                        counted,
+                        ..Rejected::counted(&user_bytes, &method, AuthRejection::Handler)
+                    };
+                    reject_request(handler, until, &mut self.write, auth_request, rejected).await?;
                 }
                 Ok(())
             } else if method.as_ref() == b"keyboard-interactive" {
@@ -1756,11 +1962,17 @@ impl Encrypted {
                 } else {
                     unreachable!()
                 };
-                auth_user.clear();
-                auth_user.push_str(&user);
                 let _ = map_err!(String::decode(r))?; // language_tag, deprecated.
                 let submethods = map_err!(String::decode(r))?;
                 map_err!(ensure_end(r))?;
+                auth_user.clear();
+                if !user_is_utf8 {
+                    let rejected =
+                        Rejected::counted(&user_bytes, &method, AuthRejection::UserNotUtf8);
+                    reject_request(handler, until, &mut self.write, auth_request, rejected).await?;
+                    return Ok(());
+                }
+                auth_user.push_str(&user);
                 debug!("{submethods:?}");
                 auth_request.current = Some(CurrentRequest::KeyboardInteractive {
                     submethods: submethods.to_string(),
@@ -1768,7 +1980,16 @@ impl Encrypted {
                 let auth = handler
                     .auth_keyboard_interactive(&user, &submethods, None)
                     .await?;
-                if reply_userauth_info_response(until, auth_request, &mut self.write, auth).await? {
+                if reply_userauth_info_response(
+                    until,
+                    handler,
+                    auth_request,
+                    &mut self.write,
+                    &user,
+                    auth,
+                )
+                .await?
+                {
                     self.state = EncryptedState::InitCompression
                 }
                 Ok(())
@@ -1782,10 +2003,8 @@ impl Encrypted {
                 } else {
                     unreachable!()
                 };
-                let reply = handler
-                    .auth_unsupported(&user_bytes, &method, UnsupportedAuth::Method)
-                    .await?;
-                reject_unsupported(until, &mut self.write, auth_request, reply, true).await?;
+                let rejected = Rejected::counted(&user_bytes, &method, AuthRejection::Method);
+                reject_request(handler, until, &mut self.write, auth_request, rejected).await?;
                 Ok(())
             }
         } else {
@@ -1832,7 +2051,7 @@ impl Encrypted {
                     PublicKeyOrCertificate::Certificate(ref cert) => {
                         if !cert.cert_type().is_user() {
                             warn!("Certificate is not a user certificate");
-                            reject_auth_request(until, &mut self.write, auth_request).await?;
+                            reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", AuthRejection::InvalidCertificate)).await?;
                             return Ok(());
                         }
 
@@ -1847,14 +2066,14 @@ impl Encrypted {
                                 .unwrap_or_default()
                         {
                             warn!("Certificate is expired or not yet valid");
-                            reject_auth_request(until, &mut self.write, auth_request).await?;
+                            reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", AuthRejection::InvalidCertificate)).await?;
                             return Ok(());
                         }
 
                         // Verify the certificate’s signature
                         if cert.verify_signature().is_err() {
                             warn!("Certificate signature is invalid");
-                            reject_auth_request(until, &mut self.write, auth_request).await?;
+                            reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", AuthRejection::InvalidCertificate)).await?;
                             return Ok(());
                         }
 
@@ -1909,10 +2128,15 @@ impl Encrypted {
                     // announce rsa-sha2-512 and sign with ssh-rsa (SHA-1).
                     let algorithm = match requested_algo {
                         Ok(algo) if algo == sig.algorithm() => algo,
-                        _ => {
+                        requested => {
                             debug!("signature algorithm does not match the requested one");
                             auth_user.clear();
-                            reject_auth_request(until, &mut self.write, auth_request).await?;
+                            let reason = if requested.is_ok() {
+                                AuthRejection::InvalidSignature
+                            } else {
+                                AuthRejection::PublicKeyAlgorithm
+                            };
+                            reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", reason)).await?;
                             return Ok(());
                         }
                     };
@@ -1970,16 +2194,16 @@ impl Encrypted {
                                     }
                                 }
                                 auth_user.clear();
-                                reject_auth_request(until, &mut self.write, auth_request).await?;
+                                reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", AuthRejection::Handler)).await?;
                             }
                         } else {
                             debug!("signature wrong");
                             auth_user.clear();
-                            reject_auth_request(until, &mut self.write, auth_request).await?;
+                            reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", AuthRejection::InvalidSignature)).await?;
                         }
                     } else {
                         auth_user.clear();
-                        reject_auth_request(until, &mut self.write, auth_request).await?;
+                        reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", AuthRejection::Handler)).await?;
                     }
                     Ok(())
                 } else {
@@ -1989,7 +2213,7 @@ impl Encrypted {
                         // Not reached: decoding the key already parsed this
                         // name. A signed request would be rejected anyway.
                         debug!("unknown public key algorithm: {pubkey_algo:?}");
-                        reject_auth_request(until, &mut self.write, auth_request).await?;
+                        reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", AuthRejection::PublicKeyAlgorithm)).await?;
                         return Ok(());
                     };
                     auth_user.push_str(user);
@@ -2030,58 +2254,71 @@ impl Encrypted {
                                 }
                             }
                             auth_user.clear();
-                            reject_auth_request(until, &mut self.write, auth_request).await?;
+                            reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", AuthRejection::Handler)).await?;
                         }
                     }
                     Ok(())
                 }
             }
-            Err(e) => match e {
-                ssh_key::Error::AlgorithmUnknown
-                | ssh_key::Error::AlgorithmUnsupported { .. }
-                | ssh_key::Error::CertificateValidation
-                | ssh_key::Error::Time => {
-                    debug!("public key error: {e}");
-                    reject_auth_request(until, &mut self.write, auth_request).await?;
-                    Ok(())
-                }
-                e => Err(crate::Error::from(e).into()),
-            },
+            Err(e) => {
+                let reason = match e {
+                    ssh_key::Error::AlgorithmUnknown | ssh_key::Error::AlgorithmUnsupported { .. } => {
+                        AuthRejection::PublicKeyAlgorithm
+                    }
+                    ssh_key::Error::CertificateValidation | ssh_key::Error::Time => {
+                        AuthRejection::InvalidCertificate
+                    }
+                    e => return Err(crate::Error::from(e).into()),
+                };
+                debug!("public key error: {e}");
+                reject_request(handler, until, &mut self.write, auth_request, Rejected::counted(user.as_bytes(), b"publickey", reason)).await?;
+                Ok(())
+            }
         }
     }
 }
 
-async fn reject_auth_request(
-    until: Instant,
-    write: &mut Vec<u8>,
-    auth_request: &mut AuthRequest,
-) -> Result<(), Error> {
-    reject(until, write, auth_request, true).await
-}
-
-/// Rejects a request that does not count toward `max_auth_attempts`.
-async fn reject_auth_request_uncounted(
-    until: Instant,
-    write: &mut Vec<u8>,
-    auth_request: &mut AuthRequest,
-) -> Result<(), Error> {
-    reject(until, write, auth_request, false).await
-}
-
-/// Rejects a request russh cannot accept with the methods the handler's
-/// `reply` sets, if any. Counts toward `max_auth_attempts` if `counted`.
-async fn reject_unsupported(
-    until: Instant,
-    write: &mut Vec<u8>,
-    auth_request: &mut AuthRequest,
-    reply: UnsupportedAuthReply,
+/// A rejection: the request's user name and method, why russh rejects it,
+/// and whether it counts toward `max_auth_attempts`.
+struct Rejected<'a> {
+    user: &'a [u8],
+    method: &'a [u8],
+    reason: AuthRejection,
     counted: bool,
-) -> Result<(), Error> {
+}
+
+impl<'a> Rejected<'a> {
+    fn counted(user: &'a [u8], method: &'a [u8], reason: AuthRejection) -> Self {
+        Rejected {
+            user,
+            method,
+            reason,
+            counted: true,
+        }
+    }
+}
+
+/// Rejects a request after `Handler::auth_rejected`, with the methods its
+/// reply sets, if any.
+async fn reject_request<H: Handler + Send>(
+    handler: &mut H,
+    until: Instant,
+    write: &mut Vec<u8>,
+    auth_request: &mut AuthRequest,
+    rejected: Rejected<'_>,
+) -> Result<(), H::Error> {
+    if rejected.reason != AuthRejection::Handler {
+        // Only the handler grants a partial success.
+        auth_request.partial_success = false;
+    }
+    let reply = handler
+        .auth_rejected(rejected.user, rejected.method, rejected.reason)
+        .await?;
     if let Some(methods) = reply.proceed_with_methods {
         auth_request.methods = methods;
     }
-    auth_request.partial_success = false;
-    reject(until, write, auth_request, counted).await
+    reject(until, write, auth_request, rejected.counted).await?;
+    Ok(())
 }
 
 /// Sends `USERAUTH_FAILURE`, or nothing once this rejection reaches
@@ -2143,22 +2380,26 @@ async fn read_userauth_info_response<H: Handler + Send, R: Reader>(
         let auth = handler
             .auth_keyboard_interactive(user, submethods, Some(Response(&mut responses.into_iter())))
             .await?;
-        let resp = reply_userauth_info_response(until, auth_request, write, auth)
-            .await
-            .map_err(H::Error::from)?;
-        Ok(resp)
+        reply_userauth_info_response(until, handler, auth_request, write, user, auth).await
     } else {
-        reject_auth_request(until, write, auth_request).await?;
+        let rejected = Rejected::counted(
+            user.as_bytes(),
+            b"keyboard-interactive",
+            AuthRejection::UnexpectedResponse,
+        );
+        reject_request(handler, until, write, auth_request, rejected).await?;
         Ok(false)
     }
 }
 
-async fn reply_userauth_info_response(
+async fn reply_userauth_info_response<H: Handler + Send>(
     until: Instant,
+    handler: &mut H,
     auth_request: &mut AuthRequest,
     write: &mut Vec<u8>,
+    user: &str,
     auth: Auth,
-) -> Result<bool, Error> {
+) -> Result<bool, H::Error> {
     match auth {
         Auth::Accept => {
             server_auth_request_success(write);
@@ -2172,7 +2413,12 @@ async fn reply_userauth_info_response(
                 auth_request.methods = proceed_with_methods;
             }
             auth_request.partial_success = partial_success;
-            reject_auth_request(until, write, auth_request).await?;
+            let rejected = Rejected::counted(
+                user.as_bytes(),
+                b"keyboard-interactive",
+                AuthRejection::Handler,
+            );
+            reject_request(handler, until, write, auth_request, rejected).await?;
             Ok(false)
         }
         Auth::Partial {
@@ -2180,22 +2426,31 @@ async fn reply_userauth_info_response(
             instructions,
             prompts,
         } => {
-            push_packet!(write, {
-                msg::USERAUTH_INFO_REQUEST.encode(write)?;
-                name.as_ref().encode(write)?;
-                instructions.as_ref().encode(write)?;
-                "".encode(write)?; // lang, should be empty
-                prompts.len().encode(write)?;
-                for &(ref a, b) in prompts.iter() {
-                    a.as_ref().encode(write)?;
-                    (b as u8).encode(write)?;
-                }
-                Ok::<(), crate::Error>(())
-            })?;
+            push_userauth_info_request(write, &name, &instructions, &prompts)?;
             Ok(false)
         }
-        Auth::UnsupportedMethod => Err(Error::UnsupportedAuthMethod),
+        Auth::UnsupportedMethod => Err(Error::UnsupportedAuthMethod.into()),
     }
+}
+
+fn push_userauth_info_request(
+    write: &mut Vec<u8>,
+    name: &str,
+    instructions: &str,
+    prompts: &[(Cow<'static, str>, bool)],
+) -> Result<(), Error> {
+    push_packet!(write, {
+        msg::USERAUTH_INFO_REQUEST.encode(write)?;
+        name.encode(write)?;
+        instructions.encode(write)?;
+        "".encode(write)?; // lang, should be empty
+        prompts.len().encode(write)?;
+        for &(ref a, b) in prompts.iter() {
+            a.as_ref().encode(write)?;
+            (b as u8).encode(write)?;
+        }
+        Ok::<(), crate::Error>(())
+    })
 }
 
 impl Session {

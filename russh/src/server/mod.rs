@@ -75,8 +75,8 @@ pub struct Config {
     /// it and [`Config::auth_rejection_time_initial`] to zero to leave the
     /// timing to the handler: a rejection is then sent as soon as the
     /// handler returns, so the handler can wait as long as it chooses, for
-    /// example as long as OpenSSH's sshd would. Requests russh cannot
-    /// accept reach [`Handler::auth_unsupported`] for that purpose.
+    /// example as long as OpenSSH's sshd would. Every rejection reaches
+    /// [`Handler::auth_rejected`] for that purpose.
     pub auth_rejection_time: std::time::Duration,
     /// Authentication rejection time override for the initial "none" auth attempt.
     /// OpenSSH clients will send an initial "none" auth to probe for authentication methods.
@@ -210,34 +210,47 @@ pub enum Auth {
     },
 }
 
-/// Why russh cannot accept an authentication request, as passed to
-/// [`Handler::auth_unsupported`].
+/// Why russh rejects an authentication request, as passed to
+/// [`Handler::auth_rejected`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnsupportedAuth {
+pub enum AuthRejection {
+    /// The handler rejected the request: its `auth_*` method answered
+    /// anything but [`Auth::Accept`], a partial success included.
+    Handler,
     /// A method russh does not implement, such as `hostbased`,
     /// `gssapi-with-mic`, `gssapi-keyex` or an unknown name.
     Method,
     /// A `password` request that asks to change the password (RFC 4252,
     /// section 8).
     PasswordChange,
-    /// A request whose user name is not UTF-8. For the `password` method
-    /// this comes from the default [`Handler::auth_password_bytes`], so a
-    /// handler that overrides it sees such names there instead.
+    /// The user name is not UTF-8. Russh rejects such a request of the
+    /// `none`, `publickey` and `keyboard-interactive` methods without asking
+    /// the handler; a `password` request is decided by
+    /// [`Handler::auth_password_bytes`], whose default rejects it.
     UserNotUtf8,
-    /// A `password` request whose password is not UTF-8, from the default
-    /// [`Handler::auth_password_bytes`].
+    /// The password of a `password` request is not UTF-8, decided as for
+    /// [`AuthRejection::UserNotUtf8`].
     PasswordNotUtf8,
+    /// A public key algorithm russh does not know or support, or a key it
+    /// cannot decode.
+    PublicKeyAlgorithm,
+    /// A certificate that is not a user certificate, is not valid now, or
+    /// whose CA signature does not verify.
+    InvalidCertificate,
+    /// A signature whose algorithm is not the one the request names, or
+    /// that does not verify.
+    InvalidSignature,
+    /// A `keyboard-interactive` response that answers no request.
+    UnexpectedResponse,
 }
 
-/// The answer of [`Handler::auth_unsupported`]. The request is always
-/// rejected; this only shapes the rejection.
+/// The answer of [`Handler::auth_rejected`]. The request is rejected all the
+/// same; this only shapes the rejection.
 #[derive(Debug, Default)]
-pub struct UnsupportedAuthReply {
-    /// The methods the rejection lists from now on. `None` keeps them
-    /// unchanged, except for a `password` request from the default
-    /// [`Handler::auth_password_bytes`], which is rejected like any failed
-    /// password.
+pub struct AuthRejectionReply {
+    /// The methods the rejection lists from now on. `None` keeps those
+    /// russh would list.
     pub proceed_with_methods: Option<MethodSet>,
 }
 
@@ -319,9 +332,9 @@ pub trait Handler: Sized {
     /// as a failed login.
     ///
     /// The default passes both to [`Handler::auth_password`] if they are
-    /// UTF-8. Otherwise it passes the request to
-    /// [`Handler::auth_unsupported`] with [`UnsupportedAuth::UserNotUtf8`]
-    /// or [`UnsupportedAuth::PasswordNotUtf8`] and rejects it.
+    /// UTF-8 and rejects the request otherwise, which reaches
+    /// [`Handler::auth_rejected`] as [`AuthRejection::UserNotUtf8`] or
+    /// [`AuthRejection::PasswordNotUtf8`].
     ///
     /// Russh makes sure rejection takes a constant [`Config::auth_rejection_time`],
     /// except if this method takes more than that.
@@ -334,45 +347,38 @@ pub trait Handler: Sized {
         Self: Send,
     {
         async move {
-            let reason = match (std::str::from_utf8(user), std::str::from_utf8(password)) {
-                (Ok(user), Ok(password)) => return self.auth_password(user, password).await,
-                (Err(_), _) => UnsupportedAuth::UserNotUtf8,
-                (Ok(_), Err(_)) => UnsupportedAuth::PasswordNotUtf8,
-            };
-            let reply = self.auth_unsupported(user, b"password", reason).await?;
-            Ok(Auth::Reject {
-                proceed_with_methods: reply.proceed_with_methods,
-                partial_success: false,
-            })
+            match (std::str::from_utf8(user), std::str::from_utf8(password)) {
+                (Ok(user), Ok(password)) => self.auth_password(user, password).await,
+                _ => Ok(Auth::reject()),
+            }
         }
     }
 
-    /// Called for an authentication request that russh cannot accept, which
-    /// it would otherwise reject without asking the handler: a method it
-    /// does not implement, a password change, or a user name or password
-    /// that is not UTF-8 (see [`UnsupportedAuth`]). `user` and `method` are
-    /// the bytes the client sent.
+    /// Called before russh rejects an authentication request, whatever its
+    /// method and whoever decided: the handler, through one of its `auth_*`
+    /// methods, or russh itself, for a request it cannot accept (see
+    /// [`AuthRejection`]). `user` and `method` are the bytes the client
+    /// sent; for [`AuthRejection::UnexpectedResponse`], the user name of the
+    /// last request and `keyboard-interactive`.
     ///
-    /// The request is always rejected and counts as a failed attempt toward
-    /// [`Config::max_auth_attempts`] (a `none` request that opens the
-    /// authentication excepted, as for [`Handler::auth_none`]). The reply
-    /// can only set the methods the rejection lists. The default rejects the
-    /// request with the methods unchanged.
-    ///
-    /// This lets a handler answer these requests as it answers the others,
-    /// for example after the delay OpenSSH's sshd takes for a failed
+    /// This is the one place for what all rejections share, for example
+    /// waiting as long as OpenSSH's sshd waits before it answers a failed
     /// attempt, together with a [`Config::auth_rejection_time`] of zero.
+    /// The reply can set the methods the rejection lists; it cannot turn the
+    /// rejection into anything else. Whether the rejection counts toward
+    /// [`Config::max_auth_attempts`] does not depend on it. The default
+    /// keeps the rejection as it is.
     ///
     /// Russh makes sure rejection takes a constant [`Config::auth_rejection_time`],
     /// except if this method takes more than that.
     #[allow(unused_variables)]
-    fn auth_unsupported(
+    fn auth_rejected(
         &mut self,
         user: &[u8],
         method: &[u8],
-        reason: UnsupportedAuth,
-    ) -> impl Future<Output = Result<UnsupportedAuthReply, Self::Error>> + Send {
-        async { Ok(UnsupportedAuthReply::default()) }
+        reason: AuthRejection,
+    ) -> impl Future<Output = Result<AuthRejectionReply, Self::Error>> + Send {
+        async { Ok(AuthRejectionReply::default()) }
     }
 
     /// Pre-authentication callback for public key authentication.
