@@ -504,13 +504,13 @@ mod tests {
     /// Answers every request russh cannot accept with `answer` and records
     /// what it was asked.
     struct Unsupported {
-        answer: fn() -> Auth,
+        answer: fn() -> UnsupportedAuthReply,
         delay: std::time::Duration,
         seen: Vec<(Vec<u8>, Vec<u8>, UnsupportedAuth)>,
     }
 
     impl Unsupported {
-        fn answering(answer: fn() -> Auth) -> Self {
+        fn answering(answer: fn() -> UnsupportedAuthReply) -> Self {
             Unsupported {
                 answer,
                 delay: std::time::Duration::ZERO,
@@ -527,7 +527,7 @@ mod tests {
             user: &[u8],
             method: &[u8],
             reason: UnsupportedAuth,
-        ) -> Result<Auth, Error> {
+        ) -> Result<UnsupportedAuthReply, Error> {
             self.seen.push((user.to_vec(), method.to_vec(), reason));
             tokio::time::sleep(self.delay).await;
             Ok((self.answer)())
@@ -564,7 +564,7 @@ mod tests {
     #[tokio::test]
     async fn requests_russh_cannot_accept_reach_the_handler() {
         let mut session = quick_auth_session();
-        let mut handler = Unsupported::answering(Auth::reject);
+        let mut handler = Unsupported::answering(UnsupportedAuthReply::default);
         let mut expected = Vec::new();
         for (packet, user, method, reason) in unsupported_requests() {
             session.process_packet(&mut handler, &packet).await.unwrap();
@@ -597,52 +597,94 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_russh_cannot_accept_is_never_accepted() {
-        let answers: [fn() -> Auth; 4] = [
-            || Auth::Accept,
-            || Auth::UnsupportedMethod,
-            || Auth::Partial {
-                name: "".into(),
-                instructions: "".into(),
-                prompts: Cow::Borrowed(&[]),
-            },
-            || Auth::Reject {
-                proceed_with_methods: None,
-                partial_success: true,
-            },
-        ];
-        for answer in answers {
-            let mut session = quick_auth_session();
-            let mut handler = Unsupported::answering(answer);
-            for (n, (packet, user, method, _)) in unsupported_requests().into_iter().enumerate() {
-                session.process_packet(&mut handler, &packet).await.unwrap();
-                let replies = take_replies(&mut session);
-                assert_eq!(replies.len(), 1, "{user:?} {method:?}");
-                assert_eq!(
-                    failure(&replies[0]),
-                    (server_methods(), false),
-                    "{user:?} {method:?}"
-                );
-                let EncryptedState::WaitingAuthRequest(ref auth) =
-                    session.common.encrypted.as_ref().unwrap().state
-                else {
-                    panic!("authenticated by {user:?} {method:?}");
-                };
-                // Each counts as a failure (the last, a `none` request, would
-                // not if it opened the authentication).
-                assert_eq!(auth.rejection_count, n + 1, "{user:?} {method:?}");
-            }
+    async fn each_request_russh_cannot_accept_is_a_failed_attempt() {
+        let mut session = quick_auth_session();
+        let mut handler = Unsupported::answering(UnsupportedAuthReply::default);
+        for (n, (packet, user, method, _)) in unsupported_requests().into_iter().enumerate() {
+            session.process_packet(&mut handler, &packet).await.unwrap();
+            let replies = take_replies(&mut session);
+            assert_eq!(replies.len(), 1, "{user:?} {method:?}");
+            assert_eq!(failure(&replies[0]).1, false, "{user:?} {method:?}");
+            let EncryptedState::WaitingAuthRequest(ref auth) =
+                session.common.encrypted.as_ref().unwrap().state
+            else {
+                panic!("authenticated by {user:?} {method:?}");
+            };
+            // Each counts as a failure (the last, a `none` request, would
+            // not if it opened the authentication).
+            assert_eq!(auth.rejection_count, n + 1, "{user:?} {method:?}");
         }
+    }
+
+    /// The default `auth_password_bytes` passes a user name or password
+    /// that is not UTF-8 to `auth_unsupported`, so a handler that only
+    /// implements `auth_password` can still answer it in its own time; the
+    /// request is rejected like any failed password.
+    #[tokio::test]
+    async fn a_password_request_that_is_not_utf8_reaches_auth_unsupported() {
+        let mut session = quick_auth_session();
+        let mut handler = Unsupported::answering(UnsupportedAuthReply::default);
+        session
+            .process_packet(&mut handler, &password_packet(b"root", b"pa\xdf", None))
+            .await
+            .unwrap();
+        session
+            .process_packet(&mut handler, &password_packet(b"r\xf6ot", b"x", None))
+            .await
+            .unwrap();
+        assert_eq!(
+            handler.seen,
+            [
+                (
+                    b"root".to_vec(),
+                    b"password".to_vec(),
+                    UnsupportedAuth::PasswordNotUtf8
+                ),
+                (
+                    b"r\xf6ot".to_vec(),
+                    b"password".to_vec(),
+                    UnsupportedAuth::UserNotUtf8
+                ),
+            ]
+        );
+        let replies = take_replies(&mut session);
+        assert_eq!(replies.len(), 2);
+        for reply in &replies {
+            let (methods, partial) = failure(reply);
+            assert!(!partial);
+            assert!(!methods.split(',').any(|m| m == "password"), "{methods}");
+        }
+        let EncryptedState::WaitingAuthRequest(ref auth) =
+            session.common.encrypted.as_ref().unwrap().state
+        else {
+            panic!("authenticated");
+        };
+        assert_eq!(auth.rejection_count, 2);
+
+        // The reply sets the methods the rejection lists.
+        let mut session = quick_auth_session();
+        let mut handler = Unsupported::answering(|| UnsupportedAuthReply {
+            proceed_with_methods: Some(MethodSet::from(
+                &[MethodKind::PublicKey, MethodKind::Password][..],
+            )),
+        });
+        session
+            .process_packet(&mut handler, &password_packet(b"root", b"\xff", None))
+            .await
+            .unwrap();
+        assert_eq!(
+            failure(&take_replies(&mut session)[0]),
+            ("publickey,password".to_owned(), false)
+        );
     }
 
     #[tokio::test]
     async fn the_handler_chooses_the_methods_a_rejection_lists() {
         let mut session = quick_auth_session();
-        let mut handler = Unsupported::answering(|| Auth::Reject {
+        let mut handler = Unsupported::answering(|| UnsupportedAuthReply {
             proceed_with_methods: Some(MethodSet::from(
                 &[MethodKind::PublicKey, MethodKind::Password][..],
             )),
-            partial_success: false,
         });
         for (packet, user, method, _) in unsupported_requests() {
             session.process_packet(&mut handler, &packet).await.unwrap();
@@ -673,7 +715,7 @@ mod tests {
     #[tokio::test]
     async fn requests_russh_cannot_accept_count_toward_max_auth_attempts() {
         let mut session = session_with_max_auth_attempts(3);
-        let mut handler = Unsupported::answering(Auth::reject);
+        let mut handler = Unsupported::answering(UnsupportedAuthReply::default);
         let requests = [
             auth_packet(b"root", b"hostbased", b""),
             password_packet(b"root", b"old", Some(b"new")),
@@ -699,7 +741,7 @@ mod tests {
     #[tokio::test]
     async fn an_initial_none_request_with_a_user_name_that_is_not_utf8_is_not_counted() {
         let mut session = session_with_max_auth_attempts(2);
-        let mut handler = Unsupported::answering(Auth::reject);
+        let mut handler = Unsupported::answering(UnsupportedAuthReply::default);
         session
             .process_packet(&mut handler, &auth_packet(b"\xff", b"none", b""))
             .await
@@ -729,11 +771,12 @@ mod tests {
             auth_packet(b"root", b"hostbased", b""),
             password_packet(b"root", b"old", Some(b"new")),
             auth_packet(b"\xff", b"publickey", b""),
+            password_packet(b"root", b"\xff", None),
             auth_packet(b"root", b"none", b""),
         ];
 
         let mut session = quick_auth_session();
-        let mut handler = Unsupported::answering(Auth::reject);
+        let mut handler = Unsupported::answering(UnsupportedAuthReply::default);
         handler.delay = handler_delay;
         for packet in &packets {
             let start = std::time::Instant::now();
@@ -742,7 +785,7 @@ mod tests {
             assert_eq!(take_replies(&mut session).len(), 1);
             assert!(elapsed < padding, "{elapsed:?} for {packet:?}");
         }
-        assert_eq!(handler.seen.len(), 3);
+        assert_eq!(handler.seen.len(), 4);
 
         let mut session = test_auth_session();
         session.common.config = Arc::new(Config {
@@ -750,7 +793,7 @@ mod tests {
             auth_rejection_time_initial: Some(padding),
             ..Config::default()
         });
-        for packet in &packets[1..3] {
+        for packet in &packets[1..5] {
             let start = std::time::Instant::now();
             session.process_packet(&mut handler, packet).await.unwrap();
             assert!(start.elapsed() >= padding, "{packet:?}");
@@ -1600,10 +1643,10 @@ impl Encrypted {
                     // A password change is not supported: the request fails
                     // and, as in OpenSSH's sshd, "password" stays offered.
                     auth_user.clear();
-                    let auth = handler
+                    let reply = handler
                         .auth_unsupported(&user_bytes, &method, UnsupportedAuth::PasswordChange)
                         .await?;
-                    reject_unsupported(until, &mut self.write, auth_request, auth, true).await?;
+                    reject_unsupported(until, &mut self.write, auth_request, reply, true).await?;
                     return Ok(());
                 }
                 let auth = handler.auth_password_bytes(&user_bytes, &password).await?;
@@ -1645,10 +1688,10 @@ impl Encrypted {
                     until = initial_auth_until.unwrap_or(until);
                 }
                 auth_user.clear();
-                let auth = handler
+                let reply = handler
                     .auth_unsupported(&user_bytes, &method, UnsupportedAuth::UserNotUtf8)
                     .await?;
-                reject_unsupported(until, &mut self.write, auth_request, auth, counted).await?;
+                reject_unsupported(until, &mut self.write, auth_request, reply, counted).await?;
                 Ok(())
             } else if method.as_ref() == b"publickey" {
                 self.server_read_auth_request_pk(
@@ -1734,10 +1777,10 @@ impl Encrypted {
                 } else {
                     unreachable!()
                 };
-                let auth = handler
+                let reply = handler
                     .auth_unsupported(&user_bytes, &method, UnsupportedAuth::Method)
                     .await?;
-                reject_unsupported(until, &mut self.write, auth_request, auth, true).await?;
+                reject_unsupported(until, &mut self.write, auth_request, reply, true).await?;
                 Ok(())
             }
         } else {
@@ -2020,21 +2063,16 @@ async fn reject_auth_request_uncounted(
     reject(until, write, auth_request, false).await
 }
 
-/// Rejects a request russh cannot accept, whatever the handler answered in
-/// `auth`: only the `proceed_with_methods` of a rejection is taken. Counts
-/// toward `max_auth_attempts` if `counted`.
+/// Rejects a request russh cannot accept with the methods the handler's
+/// `reply` sets, if any. Counts toward `max_auth_attempts` if `counted`.
 async fn reject_unsupported(
     until: Instant,
     write: &mut Vec<u8>,
     auth_request: &mut AuthRequest,
-    auth: Auth,
+    reply: UnsupportedAuthReply,
     counted: bool,
 ) -> Result<(), Error> {
-    if let Auth::Reject {
-        proceed_with_methods: Some(methods),
-        ..
-    } = auth
-    {
+    if let Some(methods) = reply.proceed_with_methods {
         auth_request.methods = methods;
     }
     auth_request.partial_success = false;

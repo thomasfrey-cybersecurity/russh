@@ -221,10 +221,24 @@ pub enum UnsupportedAuth {
     /// A `password` request that asks to change the password (RFC 4252,
     /// section 8).
     PasswordChange,
-    /// A request of a method other than `password` whose user name is not
-    /// UTF-8. (The `password` method passes such a name to
-    /// [`Handler::auth_password_bytes`].)
+    /// A request whose user name is not UTF-8. For the `password` method
+    /// this comes from the default [`Handler::auth_password_bytes`], so a
+    /// handler that overrides it sees such names there instead.
     UserNotUtf8,
+    /// A `password` request whose password is not UTF-8, from the default
+    /// [`Handler::auth_password_bytes`].
+    PasswordNotUtf8,
+}
+
+/// The answer of [`Handler::auth_unsupported`]. The request is always
+/// rejected; this only shapes the rejection.
+#[derive(Debug, Default)]
+pub struct UnsupportedAuthReply {
+    /// The methods the rejection lists from now on. `None` keeps them
+    /// unchanged, except for a `password` request from the default
+    /// [`Handler::auth_password_bytes`], which is rejected like any failed
+    /// password.
+    pub proceed_with_methods: Option<MethodSet>,
 }
 
 impl Auth {
@@ -305,7 +319,9 @@ pub trait Handler: Sized {
     /// as a failed login.
     ///
     /// The default passes both to [`Handler::auth_password`] if they are
-    /// UTF-8 and rejects the request otherwise.
+    /// UTF-8. Otherwise it passes the request to
+    /// [`Handler::auth_unsupported`] with [`UnsupportedAuth::UserNotUtf8`]
+    /// or [`UnsupportedAuth::PasswordNotUtf8`] and rejects it.
     ///
     /// Russh makes sure rejection takes a constant [`Config::auth_rejection_time`],
     /// except if this method takes more than that.
@@ -318,26 +334,30 @@ pub trait Handler: Sized {
         Self: Send,
     {
         async move {
-            match (std::str::from_utf8(user), std::str::from_utf8(password)) {
-                (Ok(user), Ok(password)) => self.auth_password(user, password).await,
-                _ => Ok(Auth::reject()),
-            }
+            let reason = match (std::str::from_utf8(user), std::str::from_utf8(password)) {
+                (Ok(user), Ok(password)) => return self.auth_password(user, password).await,
+                (Err(_), _) => UnsupportedAuth::UserNotUtf8,
+                (Ok(_), Err(_)) => UnsupportedAuth::PasswordNotUtf8,
+            };
+            let reply = self.auth_unsupported(user, b"password", reason).await?;
+            Ok(Auth::Reject {
+                proceed_with_methods: reply.proceed_with_methods,
+                partial_success: false,
+            })
         }
     }
 
     /// Called for an authentication request that russh cannot accept, which
     /// it would otherwise reject without asking the handler: a method it
-    /// does not implement, a password change, or a user name that is not
-    /// UTF-8 (see [`UnsupportedAuth`]). `user` and `method` are the bytes the
-    /// client sent.
+    /// does not implement, a password change, or a user name or password
+    /// that is not UTF-8 (see [`UnsupportedAuth`]). `user` and `method` are
+    /// the bytes the client sent.
     ///
     /// The request is always rejected and counts as a failed attempt toward
     /// [`Config::max_auth_attempts`] (a `none` request that opens the
-    /// authentication excepted, as for [`Handler::auth_none`]).
-    /// [`Auth::Accept`], [`Auth::Partial`] and [`Auth::UnsupportedMethod`]
-    /// are treated as [`Auth::reject`], and `partial_success` is ignored;
-    /// `proceed_with_methods`, if set, replaces the methods the rejection
-    /// lists. The default rejects the request with the methods unchanged.
+    /// authentication excepted, as for [`Handler::auth_none`]). The reply
+    /// can only set the methods the rejection lists. The default rejects the
+    /// request with the methods unchanged.
     ///
     /// This lets a handler answer these requests as it answers the others,
     /// for example after the delay OpenSSH's sshd takes for a failed
@@ -351,8 +371,8 @@ pub trait Handler: Sized {
         user: &[u8],
         method: &[u8],
         reason: UnsupportedAuth,
-    ) -> impl Future<Output = Result<Auth, Self::Error>> + Send {
-        async { Ok(Auth::reject()) }
+    ) -> impl Future<Output = Result<UnsupportedAuthReply, Self::Error>> + Send {
+        async { Ok(UnsupportedAuthReply::default()) }
     }
 
     /// Pre-authentication callback for public key authentication.
