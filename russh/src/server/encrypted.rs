@@ -779,10 +779,15 @@ mod tests {
         let mut handler = Unsupported::answering(UnsupportedAuthReply::default);
         handler.delay = handler_delay;
         for packet in &packets {
+            let asked = handler.seen.len();
             let start = std::time::Instant::now();
             session.process_packet(&mut handler, packet).await.unwrap();
             let elapsed = start.elapsed();
             assert_eq!(take_replies(&mut session).len(), 1);
+            // The rejection waits for the handler, but not for any padding.
+            if handler.seen.len() > asked {
+                assert!(elapsed >= handler_delay, "{elapsed:?} for {packet:?}");
+            }
             assert!(elapsed < padding, "{elapsed:?} for {packet:?}");
         }
         assert_eq!(handler.seen.len(), 4);
