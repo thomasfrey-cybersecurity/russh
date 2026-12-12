@@ -69,6 +69,14 @@ pub struct Config {
     pub methods: auth::MethodSet,
     /// Authentication rejections must happen in constant time for
     /// security reasons. Russh does not handle this by default.
+    ///
+    /// Every rejection is sent no earlier than this time after its request
+    /// arrived, whether a [`Handler`] method or russh itself rejected it. Set
+    /// it and [`Config::auth_rejection_time_initial`] to zero to leave the
+    /// timing to the handler: a rejection is then sent as soon as the
+    /// handler returns, so the handler can wait as long as it chooses, for
+    /// example as long as OpenSSH's sshd would. Requests russh cannot
+    /// accept reach [`Handler::auth_unsupported`] for that purpose.
     pub auth_rejection_time: std::time::Duration,
     /// Authentication rejection time override for the initial "none" auth attempt.
     /// OpenSSH clients will send an initial "none" auth to probe for authentication methods.
@@ -202,6 +210,23 @@ pub enum Auth {
     },
 }
 
+/// Why russh cannot accept an authentication request, as passed to
+/// [`Handler::auth_unsupported`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsupportedAuth {
+    /// A method russh does not implement, such as `hostbased`,
+    /// `gssapi-with-mic`, `gssapi-keyex` or an unknown name.
+    Method,
+    /// A `password` request that asks to change the password (RFC 4252,
+    /// section 8).
+    PasswordChange,
+    /// A request of a method other than `password` whose user name is not
+    /// UTF-8. (The `password` method passes such a name to
+    /// [`Handler::auth_password_bytes`].)
+    UserNotUtf8,
+}
+
 impl Auth {
     pub fn reject() -> Self {
         Auth::Reject {
@@ -298,6 +323,36 @@ pub trait Handler: Sized {
                 _ => Ok(Auth::reject()),
             }
         }
+    }
+
+    /// Called for an authentication request that russh cannot accept, which
+    /// it would otherwise reject without asking the handler: a method it
+    /// does not implement, a password change, or a user name that is not
+    /// UTF-8 (see [`UnsupportedAuth`]). `user` and `method` are the bytes the
+    /// client sent.
+    ///
+    /// The request is always rejected and counts as a failed attempt toward
+    /// [`Config::max_auth_attempts`] (a `none` request that opens the
+    /// authentication excepted, as for [`Handler::auth_none`]).
+    /// [`Auth::Accept`], [`Auth::Partial`] and [`Auth::UnsupportedMethod`]
+    /// are treated as [`Auth::reject`], and `partial_success` is ignored;
+    /// `proceed_with_methods`, if set, replaces the methods the rejection
+    /// lists. The default rejects the request with the methods unchanged.
+    ///
+    /// This lets a handler answer these requests as it answers the others,
+    /// for example after the delay OpenSSH's sshd takes for a failed
+    /// attempt, together with a [`Config::auth_rejection_time`] of zero.
+    ///
+    /// Russh makes sure rejection takes a constant [`Config::auth_rejection_time`],
+    /// except if this method takes more than that.
+    #[allow(unused_variables)]
+    fn auth_unsupported(
+        &mut self,
+        user: &[u8],
+        method: &[u8],
+        reason: UnsupportedAuth,
+    ) -> impl Future<Output = Result<Auth, Self::Error>> + Send {
+        async { Ok(Auth::reject()) }
     }
 
     /// Pre-authentication callback for public key authentication.
