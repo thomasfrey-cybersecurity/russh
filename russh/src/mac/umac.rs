@@ -58,7 +58,14 @@ impl<const TAG_LEN: usize, const ETM: bool> MacAlgorithm for UmacAlgorithm<TAG_L
     }
 
     fn make_mac(&self, mac_key: &[u8]) -> Box<dyn Mac + Send> {
-        Box::new(UmacMac::<TAG_LEN, ETM>(Umac::new(mac_key)))
+        // The key exchange derives exactly `key_len()` bytes; any other
+        // length is a bug, which must not pass as a shorter or padded key.
+        assert_eq!(mac_key.len(), KEY_LEN, "a UMAC key is 16 bytes");
+        let mut key = [0u8; KEY_LEN];
+        key.copy_from_slice(mac_key);
+        let mac = Box::new(UmacMac::<TAG_LEN, ETM>(Umac::new(&key)));
+        key.zeroize();
+        mac
     }
 }
 
@@ -125,15 +132,10 @@ impl<const TAG_LEN: usize> Umac<TAG_LEN> {
     /// fewer iterations is a prefix of that of more: the keys of all four
     /// iterations are derived for every tag length, and a shorter tag uses
     /// those of its first iterations.
-    fn new(key: &[u8]) -> Self {
+    fn new(key: &[u8; KEY_LEN]) -> Self {
         const { assert!(TAG_LEN == 4 || TAG_LEN == 8 || TAG_LEN == 12 || TAG_LEN == 16) };
 
-        let mut k = [0u8; KEY_LEN];
-        for (d, s) in k.iter_mut().zip(key) {
-            *d = *s;
-        }
-        let aes = Aes128::new(&k.into());
-        k.zeroize();
+        let aes = Aes128::new(&(*key).into());
 
         let mut l1 = [0u8; L1_KEY_WORDS * 4];
         kdf(&aes, 1, &mut l1);
@@ -405,10 +407,16 @@ fn poly64(k: u64, y: u64, m: u64) -> u64 {
     (plain & !mask) | (marked & mask)
 }
 
-/// `k * y + m mod prime(64)` for `k < 2^57`.
+/// `k * y + m mod prime(64)`.
 fn mul_add_mod_p64(k: u64, y: u64, m: u64) -> u64 {
+    // At most (2^64 - 1)^2 + 2^64 - 1 < 2^128.
     let x = u128::from(k) * u128::from(y) + u128::from(m);
-    // 2^64 = 59 mod p: fold the high half twice, then x < 2^64 < 2p.
+    // 2^64 = 59 mod p: each fold replaces the high half h by 59 * h. After
+    // the first x < 2^70 + 2^64, after the second x < 2^64 + 2^12, after
+    // the third x < 2^64, so the cast below loses nothing, and x < 2p.
+    // (L2-HASH keys are below 2^57, for which two folds would do; the third
+    // makes the function exact for any input.)
+    let x = (x >> 64) * 59 + (x & u128::from(u64::MAX));
     let x = (x >> 64) * 59 + (x & u128::from(u64::MAX));
     let x = (x >> 64) * 59 + (x & u128::from(u64::MAX));
     #[allow(clippy::cast_possible_truncation)]
@@ -431,12 +439,14 @@ fn poly128(k: u128, y: u128, m: u128) -> u128 {
     (plain & !mask) | (marked & mask)
 }
 
-/// `k * y + m mod prime(128)` for `k < 2^121`.
+/// `k * y + m mod prime(128)`, exact for any input.
 fn mul_add_mod_p128(k: u128, y: u128, m: u128) -> u128 {
     let (hi, lo) = mul_wide(k, y);
     let (lo, carry) = lo.overflowing_add(m);
     let hi = hi + u128::from(carry);
-    // 2^128 = 159 mod p: hi * 2^128 + lo = hi * 159 + lo, with hi < 2^122.
+    // The high half of k * y is at most 2^128 - 2, so adding the carry
+    // cannot overflow. 2^128 = 159 mod p: hi * 2^128 + lo = hi * 159 + lo,
+    // where hi * 159 has a high half top < 159.
     let (top, low) = mul_wide(hi, 159);
     let (x, carry) = low.overflowing_add(lo);
     let top = top + u128::from(carry);

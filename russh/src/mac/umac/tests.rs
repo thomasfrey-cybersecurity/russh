@@ -212,6 +212,22 @@ fn the_ssh_macs_tag_the_packet_under_the_sequence_number() {
     }
 }
 
+/// A key of another length than 16 bytes is a bug of the caller: it is
+/// refused instead of being truncated or padded.
+#[test]
+fn a_key_of_another_length_is_refused() {
+    for name in [UMAC_64, UMAC_128, UMAC_64_ETM, UMAC_128_ETM] {
+        let algorithm = MACS.get(&name).unwrap();
+        for len in [0, 15, 17, 32] {
+            let key = vec![7u8; len];
+            let refused =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| algorithm.make_mac(&key)))
+                    .is_err();
+            assert!(refused, "{name:?} took a key of {len} bytes");
+        }
+    }
+}
+
 /// The RFC's nonce `bcdefghi` has the high bytes `bcde`. With a nonce whose
 /// high bytes are zero, as every sequence number gives, the 64-bit tag
 /// differs from the RFC's: the nonce is not truncated to 32 bits.
@@ -336,7 +352,13 @@ fn the_modular_arithmetic_is_exact() {
     let mut rng = rand::rng();
     let edge64 = [0, 1, 58, 59, 60, P64 - 1, P64, P64 + 1, u64::MAX - 1, u64::MAX];
     for _ in 0..2000 {
-        let k = rng.random::<u64>() & MASK64;
+        // L2-HASH uses keys below 2^57, but the arithmetic must be exact
+        // for any key.
+        let k = match rng.random_range(0..3) {
+            0 => rng.random::<u64>() & MASK64,
+            1 => rng.random(),
+            _ => u64::MAX,
+        };
         let y = if rng.random() {
             rng.random_range(0..P64)
         } else {
@@ -364,7 +386,11 @@ fn the_modular_arithmetic_is_exact() {
 
     let edge128 = [0, 1, 158, 159, 160, P128 - 1, P128, P128 + 1, u128::MAX - 1, u128::MAX];
     for _ in 0..2000 {
-        let k = rng.random::<u128>() & MASK128;
+        let k = match rng.random_range(0..3) {
+            0 => rng.random::<u128>() & MASK128,
+            1 => rng.random(),
+            _ => u128::MAX,
+        };
         let y = if rng.random() {
             rng.random_range(0..P128)
         } else {
@@ -388,6 +414,16 @@ fn the_modular_arithmetic_is_exact() {
         };
         assert_eq!(poly128(k, y, m), expected, "k {k:#x}, y {y:#x}, m {m:#x}");
     }
+
+    // The largest inputs.
+    assert_eq!(
+        u128::from(mul_add_mod_p64(u64::MAX, u64::MAX, u64::MAX)),
+        slow_mul_add_mod(u64::MAX.into(), u64::MAX.into(), u64::MAX.into(), P64.into())
+    );
+    assert_eq!(
+        mul_add_mod_p128(u128::MAX, u128::MAX, u128::MAX),
+        slow_mul_add_mod(u128::MAX, u128::MAX, u128::MAX, P128)
+    );
 
     for x in [0, 1, P36 - 1, P36, P36 + 1, (1 << 36) - 1, 1 << 36, u64::MAX] {
         assert_eq!(reduce_p36(x), x % P36, "{x:#x}");
